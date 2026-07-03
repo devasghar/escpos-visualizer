@@ -2,6 +2,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { parseEscPos } from './escpos-parser.mjs';
+import { pngDataUri } from './png-encoder.mjs';
 
 const app = express();
 
@@ -45,10 +46,18 @@ function renderLines(lines) {
     if (line.type === 'qrcode') {
       return `<div class="placeholder qrcode">▦ QR CODE<br><small>${esc(line.data)}</small></div>`;
     }
+    if (line.type === 'nv-image-ref') {
+      return `<div class="placeholder nvimage">⚠ Stored logo #${line.number} referenced<br><small>Pixel data not in this stream — it was uploaded to the printer's flash memory separately, likely during setup.</small></div>`;
+    }
     if (line.type === 'image') {
+      if (line.rows && line.rows.length) {
+        const uri = pngDataUri(line.width, line.height, line.rows);
+        const displayW = Math.min(line.width, 360); // scale down oversized logos for the preview
+        return `<div class="logo"><img src="${uri}" width="${displayW}" alt="logo ${line.width}x${line.height}"><div class="logo-caption">${line.width}×${line.height}px</div></div>`;
+      }
       const w = Math.min(line.width || 200, 384);
       const h = Math.min(line.height || 60, 300);
-      return `<div class="placeholder image" style="width:${w}px;height:${h}px;line-height:${h}px;">IMAGE ${w}×${h}px</div>`;
+      return `<div class="placeholder image" style="width:${w}px;height:${h}px;line-height:${h}px;">IMAGE ${w}×${h}px (no pixel data captured)</div>`;
     }
     // text line
     const align = line.align === 'center' ? 'center' : line.align === 'right' ? 'right' : 'left';
@@ -58,12 +67,20 @@ function renderLines(lines) {
 }
 
 function renderLog(log) {
-  const rows = log.map((e) => `
+  const rows = log.map((e) => {
+    if (e.cmd === 'NOTE') {
+      return `
+    <tr class="note-row">
+      <td colspan="3" class="note">\u26A0 ${esc(e.detail)}</td>
+    </tr>`;
+    }
+    return `
     <tr>
       <td class="off">${e.offset}</td>
       <td class="cmd">${esc(e.cmd)}</td>
       <td class="detail">${esc(e.detail)}${e.raw ? `<br><code class="raw">${esc(e.raw)}</code>` : ''}</td>
-    </tr>`).join('');
+    </tr>`;
+  }).join('');
   return `
     <table class="log">
       <thead><tr><th>Offset</th><th>Command</th><th>Decoded</th></tr></thead>
@@ -121,6 +138,10 @@ function buildPage({ buffer, lines, log, widthMm, timestamp }) {
     overflow: hidden;
   }
   .placeholder small { font-size: 10px; word-break: break-all; }
+  .placeholder.nvimage { background: #3a2f1f; border-color: #c98a2c; color: #e8b85c; }
+  .logo { text-align: center; margin: 8px 0; }
+  .logo img { image-rendering: pixelated; max-width: 100%; }
+  .logo-caption { font-size: 10px; color: #888; margin-top: 2px; }
 
   .panel { flex: 1; min-width: 380px; max-width: 640px; }
   table.log { width: 100%; border-collapse: collapse; font-size: 12px; background: #1c1d20; border-radius: 8px; overflow: hidden; }
@@ -129,6 +150,7 @@ function buildPage({ buffer, lines, log, widthMm, timestamp }) {
   table.log td.off { color: #6ea8fe; font-family: monospace; width: 50px; }
   table.log td.cmd { font-family: monospace; color: #f5b461; white-space: nowrap; }
   code.raw { color: #888; font-size: 10px; }
+  .note { background: #3a2f1f; color: #e8b85c; font-size: 11px; line-height: 1.5; padding: 10px; }
 
   .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
   .tabs a { color: #9aa0a6; text-decoration: none; font-size: 12px; padding: 4px 10px; border: 1px solid #3a3c40; border-radius: 14px; }
@@ -160,7 +182,13 @@ ${renderLines(lines)}
 
 app.post('/print', (req, res) => {
   try {
-    const { printers, data } = req.body;
+    const { printers, data, ...rest } = req.body;
+    const extraKeys = Object.keys(rest);
+    if (extraKeys.length) {
+      console.warn('⚠ Request body has extra fields not currently handled:', extraKeys);
+      console.warn('  If your logo is sent separately from `data`, it might be here.');
+    }
+
     const timestamp = Date.now();
     const buffer = Buffer.from(data, 'base64');
 

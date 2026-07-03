@@ -129,6 +129,10 @@ export function parseEscPos(buffer) {
         log.push({ offset: i, cmd: 'ESC t', detail: `Select character code table ${buffer[i + 2]}` });
         i += 3; continue;
       }
+      if (c === 0x4d) { // ESC M n - select character font (cosmetic only, no render effect needed)
+        log.push({ offset: i, cmd: 'ESC M', detail: `Select character font ${buffer[i + 2]}` });
+        i += 3; continue;
+      }
       if (c === 0x33 || c === 0x32) { // line spacing
         const len = c === 0x33 ? 3 : 2;
         log.push({ offset: i, cmd: c === 0x33 ? 'ESC 3' : 'ESC 2', detail: 'Set line spacing' });
@@ -139,14 +143,36 @@ export function parseEscPos(buffer) {
         log.push({ offset: i, cmd: c === 0x69 ? 'ESC i' : 'ESC m', detail: 'Paper cut' });
         i += 2; continue;
       }
-      if (c === 0x2a) { // ESC * m nL nH - legacy bit image
+      if (c === 0x2a) { // ESC * m nL nH - legacy bit image (column-major dot data)
         const m = buffer[i + 2];
         const nL = buffer[i + 3], nH = buffer[i + 4];
         const width = nL + nH * 256;
-        const bytesPerCol = (m === 32 || m === 33) ? 3 : 1;
+        const bytesPerCol = (m === 32 || m === 33) ? 3 : 1; // 24-dot vs 8-dot density
+        const height = bytesPerCol * 8;
         const dataLen = width * bytesPerCol;
-        pushSpecialLine({ type: 'image', width, height: bytesPerCol * 8 });
-        log.push({ offset: i, cmd: 'ESC *', detail: `Bit image, mode ${m}, width ${width}px` });
+        const colData = buffer.slice(i + 5, i + 5 + dataLen);
+
+        // Convert column-major (1 column = bytesPerCol bytes, MSB-first top-to-bottom)
+        // into row-major scanlines so it can be PNG-encoded the same way as GS v 0.
+        const widthBytes = Math.ceil(width / 8);
+        const rows = [];
+        for (let y = 0; y < height; y++) rows.push(Buffer.alloc(widthBytes));
+        for (let x = 0; x < width; x++) {
+          for (let b = 0; b < bytesPerCol; b++) {
+            const byte = colData[x * bytesPerCol + b] ?? 0;
+            for (let k = 0; k < 8; k++) {
+              const bit = (byte >> (7 - k)) & 1;
+              if (!bit) continue;
+              const y = b * 8 + k;
+              const rowByteIdx = x >> 3;
+              const bitIdx = 7 - (x & 7);
+              rows[y][rowByteIdx] |= (1 << bitIdx);
+            }
+          }
+        }
+
+        pushSpecialLine({ type: 'image', width, height, rows });
+        log.push({ offset: i, cmd: 'ESC *', detail: `Bit image, mode ${m}, ${width}x${height}px` });
         i += 5 + dataLen; continue;
       }
 
@@ -179,7 +205,15 @@ export function parseEscPos(buffer) {
         const widthBytes = xL + xH * 256;
         const height = yL + yH * 256;
         const dataLen = widthBytes * height;
-        pushSpecialLine({ type: 'image', width: widthBytes * 8, height });
+        const data = buffer.slice(i + 8, i + 8 + dataLen);
+
+        // GS v 0 data is already row-major, MSB-first — no conversion needed.
+        const rows = [];
+        for (let y = 0; y < height; y++) {
+          rows.push(data.slice(y * widthBytes, (y + 1) * widthBytes));
+        }
+
+        pushSpecialLine({ type: 'image', width: widthBytes * 8, height, rows });
         log.push({ offset: i, cmd: 'GS v 0', detail: `Raster image ${widthBytes * 8}x${height}px` });
         i += 8 + dataLen; continue;
       }
@@ -221,6 +255,25 @@ export function parseEscPos(buffer) {
       i += 2; continue;
     }
 
+    // --- FS (0x1C) commands: NV (flash-stored) logo references ---
+    if (b === 0x1c) {
+      const c = buffer[i + 1];
+
+      if (c === 0x70) { // FS p n m - print NV bit image #n
+        const num = buffer[i + 2];
+        pushSpecialLine({ type: 'nv-image-ref', number: num });
+        log.push({ offset: i, cmd: 'FS p', detail: `Print stored logo #${num} — NOT renderable here: this only sends an ID, the actual pixel data was uploaded to the printer's flash memory in a separate, earlier command (often done once during printer setup, not per receipt).` });
+        i += 4; continue;
+      }
+      if (c === 0x71) { // FS q n [defines] - define NV bit image(s) - rare to see in a per-receipt job
+        log.push({ offset: i, cmd: 'FS q', detail: 'Define NV bit image (logo upload) — this command stores a logo into printer memory; if you see this in a normal receipt job, the logo bytes ARE present and should be supported, let me know.' });
+        i += 3; continue; // best-effort; full multi-image variable-length parsing not implemented
+      }
+
+      log.push({ offset: i, cmd: 'FS ?', detail: `Unrecognized: 1C ${hex(c ?? 0)} — skipped 2 bytes` });
+      i += 2; continue;
+    }
+
     if (b === 0x09) { // tab
       pushText('\t');
       i += 1; continue;
@@ -236,5 +289,53 @@ export function parseEscPos(buffer) {
 
   if (currentLine.runs.length) flushLine();
 
-  return { lines, log };
+  const mergedLines = mergeImageBands(lines);
+  const hadLineSpacingCmd = log.some((e) => e.cmd === 'ESC 3' || e.cmd === 'ESC 2');
+  if (mergedLines.mergedAny && !hadLineSpacingCmd) {
+    log.push({
+      offset: -1,
+      cmd: 'NOTE',
+      detail: 'Multiple image bands were detected and stitched into one seamless preview. ' +
+        'No ESC 3 / ESC 2 (line spacing) command was seen before them, so the printer falls back to its ' +
+        'default line spacing for the LF between bands. If that default does not exactly match each band\u2019s ' +
+        'height, the real printer may show a small gap that this stitched preview does not. To rule that out: ' +
+        'set line spacing to match the band height before printing, or send the logo as a single GS v 0 raster ' +
+        'image instead of multiple ESC * bands.',
+    });
+  }
+
+  return { lines: mergedLines.lines, log };
+}
+
+// Stitches consecutive same-width image bands that are separated only by a single
+// blank line (a bare LF, no other commands) into one combined image — this matches
+// how tall logos are commonly split into 24-dot ESC * strips for printing.
+function mergeImageBands(lines) {
+  const merged = [];
+  let mergedAny = false;
+  let i = 0;
+  while (i < lines.length) {
+    const cur = lines[i];
+    if (cur.type === 'image' && cur.rows) {
+      let rows = cur.rows.slice();
+      let height = cur.height;
+      let j = i + 1;
+      while (
+        lines[j] && lines[j].type === 'text' && lines[j].runs.length === 0 &&
+        lines[j + 1] && lines[j + 1].type === 'image' && lines[j + 1].rows &&
+        lines[j + 1].width === cur.width
+      ) {
+        rows = rows.concat(lines[j + 1].rows);
+        height += lines[j + 1].height;
+        mergedAny = true;
+        j += 2;
+      }
+      merged.push({ type: 'image', width: cur.width, height, rows });
+      i = j;
+      continue;
+    }
+    merged.push(cur);
+    i += 1;
+  }
+  return { lines: merged, mergedAny };
 }

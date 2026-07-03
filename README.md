@@ -7,14 +7,30 @@ double-width/height text, cuts, barcodes, and QR codes.
 
 ## Run it
 
+### Node (local)
+
 ```bash
 npm install
 node server.mjs
 ```
 
+### Docker (no local Node install needed)
+
+```bash
+docker run --rm -p 3001:3001 -v "$(pwd):/app" -w /app node:22 sh -c "npm install && node server.mjs"
+```
+
+If dependencies are already installed (`node_modules` present), you can skip
+the install step:
+
+```bash
+docker run --rm -p 3001:3001 -v "$(pwd):/app" -w /app node:22 sh -c "node server.mjs"
+```
+
 Same `POST http://localhost:3001/print` contract as before
 (`{ printers, data }` with `data` as base64), so your existing client code
-doesn't need to change.
+doesn't need to change — including when running via Docker, since the
+container just binds to the same host port.
 
 ## What's different from the original
 
