@@ -1,5 +1,8 @@
 import express from 'express';
 import fs from 'fs';
+import http from 'http';
+import https from 'https';
+import os from 'os';
 import path from 'path';
 import { parseEscPos } from './escpos-parser.mjs';
 import { pngDataUri } from './png-encoder.mjs';
@@ -204,7 +207,7 @@ app.post('/print', (req, res) => {
     const html = buildPage({ buffer, lines, log, widthMm, timestamp });
     fs.writeFileSync(htmlFile, html);
 
-    const previewUrl = `http://localhost:3001/receipts/${timestamp}.html`;
+    const previewUrl = `${req.protocol}://${req.get('host')}/receipts/${timestamp}.html`;
 
     console.log('------------------------------');
     console.log('Received print job');
@@ -245,6 +248,63 @@ app.get('/render/:timestamp', (req, res) => {
   }
 });
 
-app.listen(3001, '0.0.0.0', () => {
-  console.log('Fake printer (ESC/POS visual debugger) listening on http://localhost:3001');
+// ---------------------------------------------------------------------
+// HTTPS support
+//
+// Looks for a cert/key pair (mkcert-style) at the paths below. If found,
+// starts an HTTPS server; otherwise falls back to plain HTTP so the tool
+// still works with zero setup.
+//
+// Generate a cert with mkcert (same approach as the print agent):
+//   mkcert -install
+//   mkcert -cert-file certs/cert.pem -key-file certs/key.pem localhost 127.0.0.1 ::1 <LAN_IP>
+//
+// Override paths/port via env vars if you want a different location:
+//   SSL_CERT_FILE, SSL_KEY_FILE, PORT, HOST
+// ---------------------------------------------------------------------
+
+const PORT = process.env.PORT || 3001;
+const HOST = process.env.HOST || '0.0.0.0';
+const CERT_FILE = process.env.SSL_CERT_FILE || './certs/cert.pem';
+const KEY_FILE = process.env.SSL_KEY_FILE || './certs/key.pem';
+
+function getLanIps() {
+  const ifaces = os.networkInterfaces();
+  const ips = [];
+  for (const name of Object.keys(ifaces)) {
+    for (const iface of ifaces[name]) {
+      if (iface.family === 'IPv4' && !iface.internal) ips.push(iface.address);
+    }
+  }
+  return ips;
+}
+
+const hasCerts = fs.existsSync(CERT_FILE) && fs.existsSync(KEY_FILE);
+
+let server;
+let scheme;
+
+if (hasCerts) {
+  const options = {
+    key: fs.readFileSync(KEY_FILE),
+    cert: fs.readFileSync(CERT_FILE),
+  };
+  server = https.createServer(options, app);
+  scheme = 'https';
+} else {
+  server = http.createServer(app);
+  scheme = 'http';
+}
+
+server.listen(PORT, HOST, () => {
+  console.log(`Fake printer (ESC/POS visual debugger) listening on ${scheme}://localhost:${PORT}`);
+  if (!hasCerts) {
+    console.log(`(No cert found at ${CERT_FILE} / ${KEY_FILE} — serving plain HTTP.`);
+    console.log(` Run ./generate-certificate.sh to generate one and restart to get HTTPS.)`);
+  }
+  const lanIps = getLanIps();
+  if (lanIps.length) {
+    console.log('LAN access:');
+    for (const ip of lanIps) console.log(`  ${scheme}://${ip}:${PORT}`);
+  }
 });
