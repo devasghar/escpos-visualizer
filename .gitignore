@@ -1,3 +1,6 @@
-node_modules
-receipts
+node_modules/
+receipts/
 .DS_Store
+
+# Local development certificates
+certs/*.pem
